@@ -1,0 +1,73 @@
+name: BYMA ONs (precios para Calculadora ONs)
+
+# Baja gratis las ONs de BYMA Open Data y las publica en la rama "byma-data"
+# como byma_ons.json. La planilla "Calculadora ONs - Completa" la lee desde Apps Script
+# (BYMA bloquea los pedidos que salen de los servidores de Google).
+
+on:
+  schedule:
+    - cron: '*/15 13-20 * * 1-5'   # cada 15 min, 10:00 a 17:59 hora Argentina, lun a vie
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  byma:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Bajar ONs de BYMA
+        run: |
+          curl -sSk --max-time 90 -X POST \
+            'https://open.bymadata.com.ar/vanoms-be-core/rest/api/bymadata/free/negociable-obligations' \
+            -H 'Content-Type: application/json' -H 'Accept: application/json' \
+            -d '{"excludeZeroPxAndQty":true,"T2":true,"T1":false,"T0":false,"Content-Type":"application/json"}' \
+            -o raw.json
+          ls -l raw.json
+
+      - name: Armar byma_ons.json
+        run: |
+          mkdir -p out
+          python3 - <<'PY'
+          import json, datetime
+          raw = json.load(open('raw.json'))
+          rows = raw.get('data', raw) if isinstance(raw, dict) else raw
+          datos = {}
+          for x in rows:
+              s = str(x.get('symbol') or '')
+              if not s or '.' in s or s[-1] not in 'DCO':
+                  continue
+              p, t = 0, ''
+              bid, ask = x.get('bidPrice') or 0, x.get('offerPrice') or 0
+              if (x.get('trade') or 0) > 0:
+                  p, t = x['trade'], 'operado'
+              elif (x.get('closingPrice') or 0) > 0:
+                  p, t = x['closingPrice'], 'cierre'
+              elif bid > 0 and ask > 0:
+                  p, t = (bid + ask) / 2, 'puntas'
+              elif (x.get('previousClosingPrice') or 0) > 0:
+                  p, t = x['previousClosingPrice'], 'cierre ant.'
+              if not p:
+                  continue
+              es24 = str(x.get('settlementType')) == '2'
+              if s not in datos or es24:
+                  datos[s] = {'p': round(float(p), 4), 't': t}
+          ahora = datetime.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ')
+          json.dump({'actualizado': ahora, 'n': len(datos), 'datos': datos},
+                    open('out/byma_ons.json', 'w'), separators=(',', ':'))
+          print('especies con precio:', len(datos))
+          if len(datos) == 0:
+              raise SystemExit('BYMA no devolvió precios')
+          PY
+
+      - name: Publicar en la rama byma-data
+        run: |
+          cd out
+          git init -q
+          git checkout -q -b byma-data
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add byma_ons.json
+          git commit -q -m "BYMA ONs $(date -u +%Y-%m-%dT%H:%MZ)"
+          git push -q -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" byma-data
